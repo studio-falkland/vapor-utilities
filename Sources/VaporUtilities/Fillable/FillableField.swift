@@ -7,12 +7,27 @@ public protocol AnyFillableField {
     /// Whether the decoded request body explicitly contained this field
     /// (a `null` value counts as present).
     var isPresent: Bool { get }
+    /// Whether the field was present in the body with an explicit `null`.
+    var isNull: Bool { get }
     /// Whether the field is guarded — decoded and validated, but not
     /// auto-applied. Guarded fields are assigned by hand, typically via
     /// ``FillableDTO/willApply(to:on:)`` and `Model.set(_:to:)`.
     var isGuarded: Bool { get }
+    /// Whether the field must appear in the request body. Presence is enforced
+    /// at decode time through Vapor's `Validations`; a required field may still
+    /// be explicitly `null` if its column is nullable.
+    var isRequired: Bool { get }
+    /// Whether the target column accepts `null` (i.e. `Property.Value` is an
+    /// optional type).
+    var isNullable: Bool { get }
     /// The database field key this field maps to.
     var fieldKey: FieldKey { get }
+
+    /// Adds this field's presence requirement to a Vapor `Validations` set, so
+    /// a missing `required:` key fails with a standard validation error.
+    /// Explicit `null` satisfies presence; non-nullable columns reject it
+    /// separately in `FillableDTO.init(from:)`.
+    func addRequiredValidation(_ key: String, to validations: inout Validations)
 
     func decode(from decoder: any Decoder) throws
     func encode(to encoder: any Encoder) throws
@@ -30,11 +45,11 @@ public protocol AnyFillableField {
 /// > reflection-based decoding mutates the stored instance rather than a copy.
 ///
 /// ```swift
-/// final class TodoPatch: FillableDTO<Todo> {
-///     @FillableField(\Todo.$title) var title: String??      // required column
-///     @FillableField(\Todo.$note) var note: String???       // nullable column
-///     @FillableField(\Todo.$startsAt, converting: TodoPatch.parseDate) var startsAt: String??
-///     @FillableField(\Todo.$ownerID, guarded: true) var ownerID: UUID???
+/// final class TodoCreate: FillableDTO<Todo> {
+///     @FillableField(\Todo.$title, required: true) var title: String??  // must be present
+///     @FillableField(\Todo.$note) var note: String??                    // nullable column
+///     @FillableField(\Todo.$startsAt, converting: TodoCreate.parseDate) var startsAt: String??
+///     @FillableField(\Todo.$ownerID, guarded: true) var ownerID: UUID??
 /// }
 /// ```
 @propertyWrapper
@@ -58,6 +73,11 @@ public final class FillableField<Model, Patched, Property>: @unchecked Sendable
     // the DTO subclass assigns them itself, usually from willApply(to:on:).
     public let isGuarded: Bool
 
+    // Required fields must appear in the body. Presence is enforced at decode
+    // time by FillableDTO through Vapor's Validations; explicit null is still
+    // allowed when the column is nullable.
+    public let isRequired: Bool
+
     // Identity by default: `{ $0 as! Property.Value }` is a no-op cast both for
     // required columns (String → String) and nullable ones (String → String?), so
     // the DTO always declares `V??` — the wire type plus "present or not". Whether
@@ -66,11 +86,13 @@ public final class FillableField<Model, Patched, Property>: @unchecked Sendable
         wrappedValue: Patched?? = nil,
         _ keyPath: KeyPath<Model, Property>,
         guarded: Bool = false,
+        required: Bool = false,
         converting: @escaping (Patched) throws -> Property.Value = { $0 as! Property.Value }
     ) {
         self.wrappedValue = wrappedValue
         self.keyPath = keyPath
         self.isGuarded = guarded
+        self.isRequired = required
         self.convert = converting
     }
 }
@@ -82,10 +104,28 @@ extension FillableField: AnyFillableField {
         self.wrappedValue != nil
     }
 
+    // Explicit null is present-but-nil; absent is the outer `.none`.
+    public var isNull: Bool {
+        guard case .some(nil) = self.wrappedValue else { return false }
+        return true
+    }
+
     // The database column key, derivable from the key path alone.
     // Used for the identifier guard and for error messages.
     public var fieldKey: FieldKey {
         Model.init()[keyPath: self.keyPath].path[0]
+    }
+
+    // Whether the column accepts null, derived from the property's value type.
+    public var isNullable: Bool {
+        Property.Value.self is any FluentKit.AnyOptionalType.Type
+    }
+
+    // Presence only, expressed through Vapor's own validation machinery.
+    // Decoding `Optional<Patched>` accepts an explicit null; non-nullable
+    // columns reject null separately in FillableDTO.init(from:).
+    public func addRequiredValidation(_ key: String, to validations: inout Validations) {
+        validations.add(.key(key), as: Optional<Patched>.self, is: .valid, required: true)
     }
 
     // Called by FillableDTO only for keys that are present in the body.
@@ -114,7 +154,12 @@ extension FillableField: AnyFillableField {
     // The actual assignment: absent values are left untouched, present
     // values are converted and written to the model's input state.
     public func apply(to fields: any FluentKit.Fields) throws {
-        guard let model = fields as? Model else { return }
+        guard let model = fields as? Model else {
+            throw Abort(
+                .internalServerError,
+                reason: "FillableField for \(Model.self) cannot be applied to \(type(of: fields))."
+            )
+        }
 
         // Absent → no-op. This is what makes patch requests safe: keys that
         // weren't in the body never reach the model.
@@ -124,7 +169,7 @@ extension FillableField: AnyFillableField {
             // A real value: convert (identity for already-matching types)
             // and record it as a pending change on the model instance.
             model[keyPath: self.keyPath].value = try self.convert(value)
-        } else if Property.Value.self is any FluentKit.AnyOptionalType.Type {
+        } else if self.isNullable {
             // The column is nullable: an explicit null maps to SQL NULL.
             let nilValue = (Property.Value.self as! any FluentKit.AnyOptionalType.Type).nil as! Property.Value
             model[keyPath: self.keyPath].value = .some(nilValue)

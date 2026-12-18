@@ -404,14 +404,7 @@ Supports PostgreSQL, MySQL 8.0+, and SQLite 3.25+.
 ## Mass assignment
 
 `FillableDTO` turns a request body into model values. The DTO knows exactly which
-keys were sent, applies exactly those to the model, runs validation, and saves:
-
-- `{"note": null}` clears the column; `{}` changes nothing. Absent keys never
-touch their columns.
-- No per-field assignment code — `fill`/`update` handle the present keys,
-validation, and saving.
-- Creating new records works the same way: only the keys you set are written,
-the rest fall back to their database defaults.
+keys were sent, applies exactly those to the model, validates at decode time, and saves.
 
 ### 1. Declare your DTO
 
@@ -422,28 +415,30 @@ write, pointing at the model property:
 import VaporUtilities
 
 final class UserPatch: FillableDTO<User> {
-    @FillableField(\User.$name) var name: String??      // required column
+    @FillableField(\User.$name) var name: String??      // non-nullable column
     @FillableField(\User.$email) var email: String??    // nullable column
 }
 ```
 
-Every field is `V??` — the wire type wrapped in "present or not". Whether `null`
-is allowed depends on the column, not the DTO: nullable columns accept it, required
-columns reject it with a 400.
+Whether `null` is allowed depends on the model: nullable columns accept it, non-nullable
+columns reject it at decode time with `cannot be null`.
 
-| Wire | Meaning |
-| --- | --- |
-| key absent | column left untouched |
-| `"field": null` | write `NULL` (nullable columns) — 400 on required ones |
-| `"field": "value"` | write the value |
+Mark a field `required: true` to also require the key to be present in the body.
+
+```swift
+final class UserCreate: FillableDTO<User> {
+    @FillableField(\User.$name, required: true) var name: String??
+    @FillableField(\User.$email) var email: String??
+}
+```
 
 ### 2. Use it in your handler
 
 ```swift
-let patch = try await req.content.decode(UserPatch.self)
+let patch = try await req.content.decode(UserPatch.self)   // decodes + validates
 let user = try await User.findOrFail(req.parameters.get("userID"), on: database)
 
-// One go — validate, apply, save:
+// One go — apply, run hooks, save:
 try await user.update(patch, on: database)
 
 // Or stage first, save later (e.g. inside a transaction with more work):
@@ -452,28 +447,72 @@ try user.fill(patch)
 try await user.save(on: database)
 ```
 
-Only the keys that were actually sent end up in the `UPDATE` — absent fields
-never touch their columns — and the model's identifier can never be
-mass-assigned. Calling `update` on a fresh model creates it instead.
+Only the keys that were actually sent end up in the `UPDATE`. Calling `update` on a fresh model creates it instead.
+
+Validation runs when the body is decoded. A DTO constructed manually in code skips the
+decode-time validation hook (including required presence and null-on-non-nullable
+checks); `fill`/`update` still enforce column-level rules such as rejecting `null`
+on a non-nullable column and mass-assigning the identifier.
 
 ### 3. Validate
 
-Override `validate()` and check the fields that are present. The double
-`if let` peels the "present" layer first, then the value:
+Override `validate(_:)` and add rules to the `Validations` set. It runs at
+decode time, so an invalid body fails in `req.content.decode(_:)` with a 400
+validation error.
 
 ```swift
 final class UserPatch: FillableDTO<User> {
     @FillableField(\User.$name) var name: String??
 
-    override func validate() throws {
-        if let present = name, let name = present {
-            try Validator.count(3...).validate(name)
+    override func validate(_ validations: inout Validations) {
+        // Declarative — native Vapor validators. `required` defaults to true,
+        // so pass `required: false` for optional patch fields.
+        validations.add("name", as: String.self, is: .count(3...), required: false)
+
+        // Imperative — aggregated with the declarative failures above.
+        if case .some(.some(let name)) = name, name == "admin" {
+            validations.fail("That name is reserved.", key: "name")
         }
     }
 }
 ```
 
-### 4. Add parsing, relations and database checks
+All failures are aggregated into a single 400 validation error.
+For a required field, omit `required: false` (Vapor's default); use
+`as: String?.self` for a required-but-nullable column.
+
+### 4. Return validation errors as JSON
+
+Register the middleware once. Validation errors are returned as JSON with a 400 status.
+
+```swift
+app.middleware.use(ValidationErrorMiddleware())
+```
+
+The body always has the same four keys:
+
+```json
+{
+  "error": true,
+  "reason": "The given data was invalid",
+  "fields": {
+    "name": ["is required"],
+    "pet.name": ["is required"],
+    "items[0].name": ["cannot be null"]
+  },
+  "formErrors": []
+}
+```
+
+- `reason` is the lone form-level message when there is exactly one failure,
+  otherwise `"The given data was invalid"`.
+- `fields` maps a field path to its messages. Nested objects use dot notation
+  (`pet.name`) and array items use brackets (`items[0].name`). Field names are
+  not repeated inside the messages.
+- `formErrors` lists messages that aren't tied to a field. It always includes
+  every form-level message, even when `reason` repeats the lone one.
+
+### 5. Add parsing, relations and database checks
 
 Three opt-in extras cover the fields that aren't a straight copy:
 
@@ -514,9 +553,9 @@ final class UserPatch: FillableDTO<User> {
 }
 ```
 
-- **`willApply(to:on:)`** — an async hook with the database, running between
-validation and save. This is where uniqueness checks, existence checks, and
-relation resolution live.
+- **`willApply(to:on:)`** — an async hook with the database, running after the
+DTO is decoded and applied, before save. This is where uniqueness checks,
+existence checks, and relation resolution live.
 
 ## FluentPGVector
 

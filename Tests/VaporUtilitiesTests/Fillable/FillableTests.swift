@@ -41,10 +41,23 @@ final class TodoCreate: FillableDTO<TodoItem>, @unchecked Sendable {
     @FillableField(\TodoItem.$note) var note: String??
     @FillableField(\TodoItem.$isDone) var isDone: Bool??
 
-    override func validate() throws {
-        if let present = title, let title = present, title.count < 3 {
-            throw Abort(.badRequest, reason: "Title must be at least 3 characters.")
-        }
+    override func validate(_ validations: inout Validations) {
+        validations.add("title", as: String.self, is: .count(3...), required: false)
+    }
+}
+
+final class TodoRequired: FillableDTO<TodoItem>, @unchecked Sendable {
+    @FillableField(\TodoItem.$title, required: true) var title: String??
+    @FillableField(\TodoItem.$note, required: true) var note: String??
+}
+
+final class TodoRequiredValidated: FillableDTO<TodoItem>, @unchecked Sendable {
+    @FillableField(\TodoItem.$title, required: true) var title: String??
+
+    override func validate(_ validations: inout Validations) {
+        // Presence is already enforced by `required: true`; `required: false`
+        // here avoids a duplicate "is required" failure.
+        validations.add("title", as: String.self, is: .count(3...), required: false)
     }
 }
 
@@ -84,8 +97,8 @@ final class TodoIDPatch: FillableDTO<TodoItem>, @unchecked Sendable {
 final class BadTodo: FillableDTO<TodoItem>, @unchecked Sendable {
     @FillableField(\TodoItem.$title) var title: String??
 
-    override func validate() throws {
-        throw Abort(.badRequest, reason: "nope")
+    override func validate(_ validations: inout Validations) {
+        validations.fail("nope")
     }
 }
 
@@ -101,16 +114,113 @@ func testTripleStateDecoding() throws {
     #expect(full.presentKeys.map(\.description).sorted() == ["is_done", "note", "title"])
 
     let nulls = try JSONDecoder().decode(TodoCreate.self,
-        from: Data(#"{"title":null,"note":null,"isDone":false}"#.utf8))
-    #expect(nulls.title == .some(nil))        // present and null
+        from: Data(#"{"note":null,"isDone":false}"#.utf8))
+    #expect(nulls.title == nil)               // absent
     #expect(nulls.note == .some(nil))         // present and null
     #expect(nulls.isDone == false)
-    #expect(nulls.presentKeys.map(\.description).sorted() == ["is_done", "note", "title"])
+    #expect(nulls.presentKeys.map(\.description).sorted() == ["is_done", "note"])
 
     let empty = try JSONDecoder().decode(TodoCreate.self, from: Data(#"{}"#.utf8))
     #expect(empty.title == nil)               // absent
     #expect(empty.note == nil)
     #expect(empty.presentKeys.isEmpty)
+}
+
+@Test("declarative validations run at decode time")
+func testDeclarativeValidationsRunAtDecode() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoCreate.self, from: Data(#"{"title":"ab"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.reason.contains("title"))
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+
+    let ok = try JSONDecoder().decode(TodoCreate.self, from: Data(#"{"title":"abc"}"#.utf8))
+    #expect(ok.title == "abc")
+}
+
+// MARK: - required fields
+
+@Test("required fields must be present")
+func testRequiredFieldsMustBePresent() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoRequired.self, from: Data(#"{}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.reason.contains("title is required"))
+        #expect(error.reason.contains("note is required"))
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
+
+@Test("a missing required field names that field")
+func testRequiredFieldMissing() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoRequired.self, from: Data(#"{"title":"x"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.reason == "note is required")
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
+
+@Test("null on a required non-nullable field fails at decode")
+func testRequiredNonNullableRejectsNull() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoRequired.self, from: Data(#"{"title":null,"note":null}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.reason == "title cannot be null")
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
+
+@Test("a required nullable field accepts explicit null")
+func testRequiredNullableAcceptsNull() throws {
+    let dto = try JSONDecoder().decode(TodoRequired.self,
+        from: Data(#"{"title":"x","note":null}"#.utf8))
+    #expect(dto.title == "x")
+    #expect(dto.note == .some(nil))
+}
+
+@Test("required fields expose metadata")
+func testRequiredFieldMetadata() {
+    let fields = Dictionary(uniqueKeysWithValues: TodoRequired().fields.map { ($0.key, $0.field) })
+
+    #expect(fields["title"]?.isRequired == true)
+    #expect(fields["title"]?.isNullable == false)
+    #expect(fields["note"]?.isRequired == true)
+    #expect(fields["note"]?.isNullable == true)
+}
+
+@Test("required presence and value validators compose without duplicates")
+func testRequiredAndValueValidatorsCompose() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoRequiredValidated.self, from: Data(#"{}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.reason == "title is required")
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+
+    do {
+        _ = try JSONDecoder().decode(TodoRequiredValidated.self, from: Data(#"{"title":"ab"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.reason.contains("title"))
+        #expect(!error.reason.contains("is required"))
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+
+    let ok = try JSONDecoder().decode(TodoRequiredValidated.self, from: Data(#"{"title":"abc"}"#.utf8))
+    #expect(ok.title == "abc")
 }
 
 // MARK: - fill (in-memory)
@@ -146,11 +256,24 @@ func testFillWithNull() throws {
     #expect(todo.title == "T")                // untouched
 }
 
-@Test("fill rejects null for a required column")
-func testFillRejectsNullForRequired() throws {
-    let patch = try JSONDecoder().decode(TodoCreate.self, from: Data(#"{"title":null}"#.utf8))
-    let todo = TodoItem()
+@Test("null on a non-nullable column fails at decode")
+func testNullOnNonNullableColumnFailsAtDecode() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoCreate.self, from: Data(#"{"title":null}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.reason == "title cannot be null")
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
 
+@Test("fill still rejects null for a manually constructed DTO")
+func testFillStillRejectsNullForManuallyConstructedDTO() throws {
+    let patch = TodoCreate()
+    patch.title = .some(nil as String?)   // explicit null, bypassing decode-time validation
+
+    let todo = TodoItem()
     do {
         try todo.fill(patch)
         Issue.record("Expected an Abort error")
@@ -336,28 +459,17 @@ func testUpdateWillApply() async throws {
     #expect(todo.ownerID == ownerID)
 }
 
-@Test("validation errors abort before any write")
-func testValidationAbortsBeforeSave() async throws {
-    nonisolated(unsafe) var executed = false
-    let db = CallbackTestDatabase { _ in
-        executed = true
-        return []
-    }
-
-    let todo = TodoItem()
-    todo.id = UUID()
-    todo._$idExists = true
-
-    let patch = try JSONDecoder().decode(BadTodo.self, from: Data(#"{"title":"x"}"#.utf8))
+@Test("validation errors surface at decode time")
+func testValidationAbortsBeforeSave() throws {
+    // `BadTodo.validate(_:)` runs during decoding, before any model exists.
     do {
-        try await todo.update(patch, on: db.db)
-        Issue.record("Expected an Abort error")
-    } catch let error as Abort {
+        _ = try JSONDecoder().decode(BadTodo.self, from: Data(#"{"title":"x"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
         #expect(error.reason == "nope")
     } catch {
         Issue.record("Unexpected error type: \(error)")
     }
-    #expect(!executed)
 }
 
 // MARK: - Helpers

@@ -15,19 +15,19 @@ private func fillableKeyName(_ label: String) -> String {
 ///
 /// ```swift
 /// final class TodoPatch: FillableDTO<Todo> {
-///     @FillableField(\Todo.$title) var title: String??      // required column
+///     @FillableField(\Todo.$title) var title: String??      // non-nullable column
 ///     @FillableField(\Todo.$note) var note: String??        // nullable column
 ///
-///     override func validate() throws { ... }
+///     override func validate(_ validations: inout Validations) { ... }
 ///     override func willApply(to todo: Todo, on database: any Database) async throws { ... }
 /// }
 ///
 /// // Controller:
-/// let patch = try req.content.decode(TodoPatch.self)
+/// let patch = try req.content.decode(TodoPatch.self)   // decodes + validates
 /// let todo = try await Todo.findOrFail(req.parameters.get("todoID"), on: req.db)
-/// try await todo.update(patch, on: req.db)          // validate → hooks → apply → save
+/// try await todo.update(patch, on: req.db)             // hooks → apply → save
 /// // or stage in memory first:
-/// try todo.fill(patch)                               // validate + apply, no database
+/// try todo.fill(patch)                                 // apply only, no database
 /// ```
 open class FillableDTO<Model>: Codable, @unchecked Sendable
     where Model: FluentKit.Model
@@ -45,62 +45,95 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
         // ones declared in the DTO subclass (not in this base class).
         self.init()
         let container = try decoder.container(keyedBy: DynamicKey.self)
+        let fields = self.fields
 
-        // Mirror yields (label, value) pairs. The label is the Swift property
-        // name — our JSON key — and non-fillable helpers are skipped.
-        for (label, value) in Mirror(reflecting: self).children {
-            guard let label, let field = value as? any AnyFillableField else { continue }
-
-            // `container.contains` is the presence check: absent keys keep
-            // their initialized `.none` state instead of being decoded.
-            guard let key = DynamicKey(stringValue: fillableKeyName(label)), container.contains(key) else { continue }
+        // `container.contains` is the presence check: absent keys keep
+        // their initialized `.none` state instead of being decoded.
+        for (key, field) in fields {
+            guard let codingKey = DynamicKey(stringValue: key), container.contains(codingKey) else { continue }
 
             // Hand the raw value container to the wrapper, which knows how
             // to tell null apart from a value for its own type.
-            let sub = try container.superDecoder(forKey: key)
+            let sub = try container.superDecoder(forKey: codingKey)
             do {
                 try field.decode(from: sub)
             } catch {
-                // Re-wrap with the field name so decode failures read well
+                // Re-wrap with the JSON key so decode failures read well
                 // in client-facing error messages.
                 throw DecodingError.dataCorrupted(.init(
-                    codingPath: decoder.codingPath + [key],
-                    debugDescription: "Could not decode fillable field '\(label)'",
+                    codingPath: decoder.codingPath + [codingKey],
+                    debugDescription: "Could not decode fillable field '\(key)'",
                     underlyingError: error
                 ))
             }
         }
+
+        // Run the DTO's validations against the original decoder. Required
+        // fields get a presence check, explicit nulls on non-nullable columns
+        // get a "cannot be null" failure, then the DTO's own declarative and
+        // imperative rules run. Everything aggregates into one
+        // `ValidationsError`.
+        var validations = Validations()
+        for (key, field) in fields {
+            if field.isRequired {
+                field.addRequiredValidation(key, to: &validations)
+            }
+            if field.isNull && !field.isNullable {
+                validations.add(
+                    .key(key),
+                    result: FillableValidationFailure("cannot be null")
+                )
+            }
+        }
+        self.validate(&validations)
+        try validations.validate(decoder).assert()
     }
 
     // Encoding mirrors decoding, but only emits fields that are present —
     // an absent field is skipped entirely rather than encoded as null.
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: DynamicKey.self)
-        for (label, value) in Mirror(reflecting: self).children {
-            guard let label, let field = value as? any AnyFillableField, field.isPresent else { continue }
-            guard let key = DynamicKey(stringValue: fillableKeyName(label)) else { continue }
-            try field.encode(to: container.superEncoder(forKey: key))
+        for (key, field) in self.fields where field.isPresent {
+            guard let codingKey = DynamicKey(stringValue: key) else { continue }
+            try field.encode(to: container.superEncoder(forKey: codingKey))
+        }
+    }
+
+    /// Every fillable field paired with its JSON key. Enumerates the same
+    /// reflected properties as decoding and encoding.
+    public var fields: [(key: String, field: any AnyFillableField)] {
+        Mirror(reflecting: self).children.compactMap { label, value in
+            guard let label, let field = value as? any AnyFillableField else { return nil }
+            return (fillableKeyName(label), field)
         }
     }
 
     /// The database field keys that were present in the decoded payload
     /// (including explicit nulls). Useful for logging or conditional logic.
     public var presentKeys: [FieldKey] {
-        // Same reflection walk as decode/encode; only keys whose outer
-        // optional is set count as "present".
-        Mirror(reflecting: self).children.compactMap { (_, value) in
-            guard let field = value as? any AnyFillableField, field.isPresent else { return nil }
-            return field.fieldKey
-        }
+        self.fields.compactMap { $0.field.isPresent ? $0.field.fieldKey : nil }
     }
 
-    /// Validates the DTO. Only fields that are present should be validated;
-    /// absent keys decode as `nil` (outer optional) and must be ignored.
-    open func validate() throws {}
+    /// Validates the DTO at decode time. Add declarative per-field rules with
+    /// `validations.add(...)` and record imperative/cross-field failures with
+    /// `validations.fail(...)`. All failures are aggregated into a single
+    /// `ValidationsError` before the DTO is returned from `init(from:)`.
+    /// Required presence and explicit-null-on-non-nullable checks are added
+    /// automatically before this hook runs.
+    ///
+    /// Absent fields have a `nil` outer optional and must be ignored by
+    /// imperative checks. Declarative rules default to `required: true` in
+    /// Vapor; pass `required: false` for optional patch fields.
+    ///
+    /// Fields marked `@FillableField(required: true)` already have their
+    /// presence checked before this hook runs; use `required: false` on their
+    /// value validators here to avoid duplicate "is required" failures.
+    open func validate(_ validations: inout Validations) {}
 
     /// Hook for database-dependent work — uniqueness checks, existence checks,
-    /// relation resolution via `set(_:to:)`. Runs after `validate()` and
-    /// before values are applied. Only called by ``update(_:on:)``.
+    /// relation resolution via `set(_:to:)`. Runs after the DTO's values have
+    /// been applied and before the model is saved. Only called by
+    /// ``update(_:on:)``.
     open func willApply(to model: Model, on database: any Database) async throws {}
 
     /// Applies all unguarded fillable fields to the model. Identifier fields
@@ -121,23 +154,20 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
         }
     }
 
-    /// `fill`: validate and apply values to the model instance.
-    /// Never touches the database, so `willApply` does not run.
+    /// `fill`: apply values to the model instance. Never touches the database,
+    /// so `willApply` does not run. Validation already ran at decode time.
     public func fill(_ model: Model) throws {
-        // Validate first, so invalid payloads fail before any assignment.
-        try self.validate()
-
         // Assign every present, unguarded field onto the model instance.
         // Fields end up with "input" provenance, so a later `save()` writes
         // exactly the columns that were touched.
         try self.apply(to: model)
     }
 
-    /// `update`: validate, run database hooks, apply values, and
-    /// save in one go. Saving is skipped when nothing changed; creating an
-    /// empty model is rejected.
+    /// `update`: run database hooks, apply values, and save in one go.
+    /// Validation already ran at decode time. Saving is skipped when nothing
+    /// changed; creating an empty model is rejected.
     public func update(_ model: Model, on database: any Database) async throws {
-        // Same as fill: validate and apply the present fields in memory.
+        // Stage the present fields in memory, then run DB-dependent hooks.
         try self.fill(model)
 
         // DB-dependent work (uniqueness checks, relation resolution) happens
