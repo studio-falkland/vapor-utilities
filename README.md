@@ -516,23 +516,30 @@ The body always has the same four keys:
 
 Three opt-in extras cover the fields that aren't a straight copy:
 
-- **`converting:`** — turn the wire value into the column type, e.g. a `String` timestamp into a `Date`:
+- **`parsing:`** — turn the input value into the column type. The parser is supplied by the caller; `parseDate` below is pseudocode:
 
 ```swift
 final class UserPatch: FillableDTO<User> {
-    @FillableField(\User.$joinedAt, converting: UserPatch.parseDate)
+    @FillableField(\User.$joinedAt, parsing: parseDate)
     var joinedAt: String??
 
-    private static let iso = ISO8601DateFormatter()
-
-    static func parseDate(_ string: String) throws -> Date {
-        guard let date = iso.date(from: string) else {
-            throw Abort(.badRequest, reason: "Invalid date '\(string)'.")
+    override func validate(_ validations: inout Validations) {
+        if case .success(let parsedValue)? = $joinedAt.parsed {
+            // Use the parsed column value here.
         }
-        return date
     }
 }
 ```
+
+Parsers run while the DTO is decoded. A parsing failure becomes a validation
+error for that field, aggregated with the DTO's other validation failures. Use
+`Abort` or `LocalizedError` to provide the message; other errors produce
+`is invalid`.
+
+The field property keeps its input type (`String??` here). During `validate`,
+use `$joinedAt.parsed` to access the result: `.success` contains the column
+value, `.failure` contains the error, and `nil` means parsing was not performed
+for an absent, null, or guarded field.
 
 - **`guarded: true`** — the DTO decodes and validates the field, but doesn't
 auto-apply it; you assign it yourself where it belongs (usually relations):

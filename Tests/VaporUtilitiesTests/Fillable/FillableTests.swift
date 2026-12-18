@@ -84,18 +84,86 @@ final class TodoGuardedTitle: FillableDTO<TodoItem>, @unchecked Sendable {
     @FillableField(\TodoItem.$title, guarded: true) var title: String??
 }
 
-final class TodoSchedule: FillableDTO<TodoItem>, @unchecked Sendable {
-    nonisolated(unsafe) static let iso = ISO8601DateFormatter()
-
-    static func parseDate(_ string: String) throws -> Date {
-        guard let date = Self.iso.date(from: string) else {
-            throw Abort(.badRequest, reason: "Invalid date '\(string)'.")
-        }
-        return date
+private func parseTodoDate(_ string: String) throws -> Date {
+    guard let date = ISO8601DateFormatter().date(from: string) else {
+        throw Abort(.badRequest, reason: "Invalid date '\(string)'.")
     }
+    return date
+}
 
-    @FillableField(\TodoItem.$dueDate, converting: { try TodoSchedule.parseDate($0) })
+final class TodoSchedule: FillableDTO<TodoItem>, @unchecked Sendable {
+    @FillableField(\TodoItem.$dueDate, parsing: parseTodoDate)
     var dueDate: String??
+}
+
+final class TodoParsedTitle: FillableDTO<TodoItem>, @unchecked Sendable {
+    nonisolated(unsafe) static var parseCount = 0
+
+    @FillableField(\TodoItem.$title, parsing: { value in
+        TodoParsedTitle.parseCount += 1
+        return "\(value)-\(TodoParsedTitle.parseCount)"
+    })
+    var title: String??
+
+    private(set) var titleDuringValidation: String?
+
+    override func validate(_ validations: inout Validations) {
+        if case .success(let parsedValue)? = $title.parsed {
+            titleDuringValidation = parsedValue
+        }
+    }
+}
+
+final class TodoMultipleParsedFields: FillableDTO<TodoItem>, @unchecked Sendable {
+    @FillableField(\TodoItem.$title) var title: String??
+
+    @FillableField(\TodoItem.$dueDate, parsing: parseTodoDate)
+    var dueDate: String??
+
+    @FillableField(\TodoItem.$ownerID, parsing: { value in
+        guard let ownerID = UUID(uuidString: value) else {
+            throw Abort(.badRequest, reason: "Invalid owner ID '\(value)'.")
+        }
+        return ownerID
+    })
+    var ownerID: String??
+
+    override func validate(_ validations: inout Validations) {
+        validations.add("title", as: String.self, is: .count(3...), required: false)
+    }
+}
+
+private enum StubParsingError: LocalizedError {
+    case localized
+    case unlocalized
+
+    var errorDescription: String? {
+        switch self {
+        case .localized: "Localized parsing failure."
+        case .unlocalized: nil
+        }
+    }
+}
+
+final class TodoParsingErrors: FillableDTO<TodoItem>, @unchecked Sendable {
+    @FillableField(\TodoItem.$dueDate, parsing: { value in
+        if value == "localized" {
+            throw StubParsingError.localized
+        }
+        throw StubParsingError.unlocalized
+    })
+    var dueDate: String??
+
+    @FillableField(\TodoItem.$ownerID, guarded: true, parsing: { _ in
+        throw StubParsingError.localized
+    })
+    var ownerID: String??
+
+    override func validate(_ validations: inout Validations) {
+        if case .failure(_)? = $dueDate.parsed {
+            validations.fail("Parsing failure was observable.", key: "parsed")
+        }
+    }
 }
 
 final class TodoIDPatch: FillableDTO<TodoItem>, @unchecked Sendable {
@@ -310,10 +378,9 @@ func testFillRejectsIdentifier() throws {
     }
 }
 
-@Test("fill converts values through the converting closure")
-func testFillConverts() throws {
-    // ISO8601DateFormatter strips fractional seconds, so compare whole seconds.
-    let date = try #require(TodoSchedule.iso.date(from: "2026-09-12T14:00:00Z"))
+@Test("fill parses values through the parsing closure")
+func testFillParses() throws {
+    let date = try #require(ISO8601DateFormatter().date(from: "2026-09-12T14:00:00Z"))
     let patch = try JSONDecoder().decode(TodoSchedule.self,
         from: Data(#"{"dueDate":"2026-09-12T14:00:00Z"}"#.utf8))
     let todo = TodoItem()
@@ -321,6 +388,115 @@ func testFillConverts() throws {
     try todo.fill(patch)
 
     #expect(todo.dueDate == date)
+}
+
+@Test("parsed values are available to validate and reused until raw values change")
+func testParsedValueAvailableToValidate() throws {
+    TodoParsedTitle.parseCount = 0
+    let patch = try JSONDecoder().decode(TodoParsedTitle.self,
+        from: Data(#"{"title":"hello"}"#.utf8))
+
+    #expect(patch.title == "hello") // The wrapped property remains raw.
+    #expect(patch.titleDuringValidation == "hello-1")
+    #expect(TodoParsedTitle.parseCount == 1)
+
+    let todo = TodoItem()
+    try todo.fill(patch)
+
+    #expect(todo.title == "hello-1")
+    #expect(TodoParsedTitle.parseCount == 1)
+
+    patch.title = .some(.some("goodbye"))
+    #expect(patch.$title.parsed == nil)
+
+    try todo.fill(patch)
+
+    #expect(todo.title == "goodbye-2")
+    #expect(TodoParsedTitle.parseCount == 2)
+}
+
+@Test("throwing parsing becomes a field validation error at decode")
+func testParsingFailureBecomesValidationError() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoSchedule.self,
+            from: Data(#"{"dueDate":"not-a-date"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.fieldErrors["dueDate"] == ["Invalid date 'not-a-date'."])
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
+
+@Test("parsing failures aggregate with other validation failures")
+func testParsingFailuresAggregate() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoMultipleParsedFields.self,
+            from: Data(#"{"title":"x","dueDate":"bad","ownerID":"bad"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.fieldErrors["title"]?.isEmpty == false)
+        #expect(error.fieldErrors["dueDate"] == ["Invalid date 'bad'."])
+        #expect(error.fieldErrors["ownerID"] == ["Invalid owner ID 'bad'."])
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
+
+@Test("localized parsing errors provide the validation message")
+func testLocalizedParsingErrorMessage() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoParsingErrors.self,
+            from: Data(#"{"dueDate":"localized"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.fieldErrors["dueDate"] == ["Localized parsing failure."])
+        #expect(error.fieldErrors["parsed"] == ["Parsing failure was observable."])
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
+
+@Test("unknown parsing errors use a generic validation message")
+func testUnknownParsingErrorMessage() throws {
+    do {
+        _ = try JSONDecoder().decode(TodoParsingErrors.self,
+            from: Data(#"{"dueDate":"unknown"}"#.utf8))
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.fieldErrors["dueDate"] == ["is invalid"])
+        #expect(error.fieldErrors["parsed"] == ["Parsing failure was observable."])
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
+}
+
+@Test("absent and null values skip parsing validation")
+func testAbsentAndNullSkipParsingValidation() throws {
+    let absent = try JSONDecoder().decode(TodoParsingErrors.self, from: Data(#"{}"#.utf8))
+    #expect(absent.dueDate == nil)
+    #expect(absent.$dueDate.parsed == nil)
+
+    let null = try JSONDecoder().decode(TodoParsingErrors.self,
+        from: Data(#"{"dueDate":null}"#.utf8))
+    #expect(null.dueDate == .some(nil))
+    #expect(null.$dueDate.parsed == nil)
+}
+
+@Test("fill still throws parsing errors for manually constructed DTOs")
+func testManualDTOParsingStillThrowsFromFill() throws {
+    let patch = TodoSchedule()
+    patch.dueDate = .some("not-a-date")
+    let todo = TodoItem()
+
+    do {
+        try todo.fill(patch)
+        Issue.record("Expected an Abort error")
+    } catch let error as Abort {
+        #expect(error.reason == "Invalid date 'not-a-date'.")
+    } catch {
+        Issue.record("Unexpected error type: \(error)")
+    }
 }
 
 // MARK: - guarded fields + set helper
@@ -336,7 +512,18 @@ func testGuardedFieldsNotAutoApplied() throws {
     try todo.fill(patch)                      // sync: willApply does not run
 
     #expect(todo.ownerID == nil)              // guarded → untouched by fill
-    #expect(patch.presentKeys.map(\.description).sorted() == ["owner_id"])
+    #expect(patch.presentKeys.map(\.description) == ["owner_id"])
+}
+
+@Test("guarded fields skip automatic parsing validation")
+func testGuardedFieldSkipsAutomaticParsingValidation() throws {
+    let patch = try JSONDecoder().decode(TodoParsingErrors.self,
+        from: Data(#"{"ownerID":"not-a-uuid"}"#.utf8))
+    let todo = TodoItem()
+
+    try todo.fill(patch)
+
+    #expect(todo.ownerID == nil)
 }
 
 @Test("guarded fields skip the automatic null check")

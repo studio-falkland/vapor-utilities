@@ -72,10 +72,11 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
 
         // Run the DTO's validations against the original decoder. Required
         // fields get a presence check, explicit nulls on non-nullable columns
-        // get a "cannot be null" failure (guarded fields skip this because the
-        // subclass assigns them itself), then the DTO's own declarative and
-        // imperative rules run. Everything aggregates into one
-        // `ValidationsError`.
+        // get a "cannot be null" failure, and throwing parsers get a
+        // field-specific failure. Guarded fields skip the automatic null and
+        // parsing checks because the subclass assigns them itself. Then the
+        // DTO's own declarative and imperative rules run. Everything aggregates
+        // into one `ValidationsError`.
         var validations = Validations()
         for (key, field) in fields {
             if field.isRequired {
@@ -89,6 +90,7 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
                     result: FillableValidationFailure("cannot be null")
                 )
             }
+            field.addParsingValidation(key, to: &validations)
         }
         self.validate(&validations)
         try validations.validate(decoder).assert()
@@ -123,8 +125,10 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
     /// `validations.add(...)` and record imperative/cross-field failures with
     /// `validations.fail(...)`. All failures are aggregated into a single
     /// `ValidationsError` before the DTO is returned from `init(from:)`.
-    /// Required presence and explicit-null-on-non-nullable checks are added
-    /// automatically before this hook runs.
+    /// Required presence, explicit-null-on-non-nullable, and parsing checks
+    /// are added automatically before this hook runs. Wrapped properties still
+    /// contain raw decoded values; inspect a field's projected `parsed` for its
+    /// parsed value or parsing error.
     ///
     /// Absent fields have a `nil` outer optional and must be ignored by
     /// imperative checks. Declarative rules default to `required: true` in
@@ -152,7 +156,9 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
     ) async throws {}
 
     /// Applies all unguarded fillable fields to the model. Identifier fields
-    /// and nulls targeting required columns are rejected.
+    /// and nulls targeting required columns are rejected. Stored parsing
+    /// results are reused; manually constructed or subsequently modified DTOs
+    /// parse lazily and can still throw directly from this method.
     open func apply(to model: Model) throws {
         // Changing the primary key is never a mass-assignment concern, so the
         // model's id keys are collected once and checked per field.
@@ -219,7 +225,7 @@ public extension FluentKit.Model {
     func set<Property: QueryableProperty, Patched: Codable & Sendable>(
         _ value: Patched??,
         to keyPath: KeyPath<Self, Property>,
-        converting: @escaping (Patched) throws -> Property.Value = { $0 as! Property.Value }
+        parsing: @escaping (Patched) throws -> Property.Value = { $0 as! Property.Value }
     ) throws where Property.Model == Self {
         // The outer optional is the presence marker, identical to the DTO
         // semantics: `.none` means "leave it alone".
@@ -234,7 +240,7 @@ public extension FluentKit.Model {
 
         if let value = present {
             // A real value — record it as a pending change.
-            property.value = try converting(value)
+            property.value = try parsing(value)
         } else if Property.Value.self is any FluentKit.AnyOptionalType.Type {
             // Explicit null on a nullable column → SQL NULL.
             let nilValue = (Property.Value.self as! any FluentKit.AnyOptionalType.Type).nil as! Property.Value

@@ -1,3 +1,4 @@
+import Foundation
 import FluentKit
 import Vapor
 
@@ -29,6 +30,12 @@ public protocol AnyFillableField {
     /// separately in `FillableDTO.init(from:)`.
     func addRequiredValidation(_ key: String, to validations: inout Validations)
 
+    /// Runs the parser for a present, non-null value, stores its result,
+    /// and records any error as a validation failure against `key`. Absent,
+    /// null, and guarded fields are skipped. Applying the field reuses a
+    /// successful stored result.
+    func addParsingValidation(_ key: String, to validations: inout Validations)
+
     func decode(from decoder: any Decoder) throws
     func encode(to encoder: any Encoder) throws
     func apply(to model: any FluentKit.Fields) throws
@@ -48,26 +55,41 @@ public protocol AnyFillableField {
 /// final class TodoCreate: FillableDTO<Todo> {
 ///     @FillableField(\Todo.$title, required: true) var title: String??  // must be present
 ///     @FillableField(\Todo.$note) var note: String??                    // nullable column
-///     @FillableField(\Todo.$startsAt, converting: TodoCreate.parseDate) var startsAt: String??
+///     @FillableField(\Todo.$startsAt, parsing: parseDate) var startsAt: String??
 ///     @FillableField(\Todo.$ownerID, guarded: true) var ownerID: UUID??
 /// }
 /// ```
+///
+/// `parseDate` is pseudocode for a caller-provided parser.
 @propertyWrapper
 public final class FillableField<Model, Patched, Property>: @unchecked Sendable
     where Model: FluentKit.Model, Patched: Codable & Sendable, Property: QueryableProperty, Property.Model == Model
 {
     // The triple state of the field: `.none` = key absent from the body,
     // `.some(nil)` = explicitly null, `.some(.some(v))` = a value.
-    public var wrappedValue: Patched??
+    public var wrappedValue: Patched?? {
+        didSet { parsed = nil }
+    }
+
+    /// The decode-time parsing result for a present, non-null, unguarded value.
+    ///
+    /// This is `nil` for absent, null, and guarded fields. During the DTO's
+    /// `validate(_:)` hook, access it through the projected wrapper as
+    /// `$field.parsed`. Changing `wrappedValue` clears the result.
+    public private(set) var parsed: Result<Property.Value, any Error>?
+
+    /// Exposes parsing state to the DTO while keeping the wrapped property's
+    /// raw input type unchanged.
+    public var projectedValue: FillableField<Model, Patched, Property> { self }
 
     // The typed key path is the whole trick: `model[keyPath:].value = ...`
     // is a compile-time-checked assignment that Fluent records as "changed",
     // so the value will be written by the next `save()`.
     private let keyPath: KeyPath<Model, Property>
 
-    // Optional conversion from the DTO type to the column type
+    // Optional parsing from the DTO type to the column type
     // (e.g. an ISO-8601 `String` into a `Date` column). Identity by default.
-    private let convert: (Patched) throws -> Property.Value
+    private let parse: (Patched) throws -> Property.Value
 
     // Guarded fields are decoded and validated but never auto-applied;
     // the DTO subclass assigns them itself, usually from willApply(to:on:validations:).
@@ -80,20 +102,20 @@ public final class FillableField<Model, Patched, Property>: @unchecked Sendable
 
     // Identity by default: `{ $0 as! Property.Value }` is a no-op cast both for
     // required columns (String → String) and nullable ones (String → String?), so
-    // the DTO always declares `V??` — the wire type plus "present or not". Whether
+    // the DTO always declares `V??` — the input type plus "present or not". Whether
     // null is legal is decided at apply time from the column, not the DTO type.
     public init(
         wrappedValue: Patched?? = nil,
         _ keyPath: KeyPath<Model, Property>,
         guarded: Bool = false,
         required: Bool = false,
-        converting: @escaping (Patched) throws -> Property.Value = { $0 as! Property.Value }
+        parsing: @escaping (Patched) throws -> Property.Value = { $0 as! Property.Value }
     ) {
         self.wrappedValue = wrappedValue
         self.keyPath = keyPath
         self.isGuarded = guarded
         self.isRequired = required
-        self.convert = converting
+        self.parse = parsing
     }
 }
 
@@ -128,6 +150,37 @@ extension FillableField: AnyFillableField {
         validations.add(.key(key), as: Optional<Patched>.self, is: .valid, required: true)
     }
 
+    /// Checks parsing without changing the field's raw decoded value.
+    ///
+    /// This runs before the DTO's `validate(_:)` hook. The wrapped property
+    /// still sees `Patched` values, while the projected `parsed` contains the
+    /// parsed value or the error. A successful result is reused by `apply(to:)`
+    /// instead of running the parser a second time. Error messages come from
+    /// `AbortError` or `LocalizedError` when available; unknown errors use a
+    /// generic message to avoid exposing internal details.
+    public func addParsingValidation(_ key: String, to validations: inout Validations) {
+        self.parsed = nil
+        guard !self.isGuarded, case .some(.some(let value)) = self.wrappedValue else { return }
+
+        do {
+            let parsedValue = try self.parse(value)
+            self.parsed = .success(parsedValue)
+        } catch {
+            self.parsed = .failure(error)
+
+            let message: String
+            if let abortError = error as? any AbortError {
+                message = abortError.reason
+            } else if let localizedError = error as? any LocalizedError,
+                      let description = localizedError.errorDescription {
+                message = description
+            } else {
+                message = "is invalid"
+            }
+            validations.fail(message, key: key)
+        }
+    }
+
     // Called by FillableDTO only for keys that are present in the body.
     // A JSON null becomes `.some(nil)`; anything else decodes as `Patched`.
     public func decode(from decoder: any Decoder) throws {
@@ -152,7 +205,7 @@ extension FillableField: AnyFillableField {
     }
 
     // The actual assignment: absent values are left untouched, present
-    // values are converted and written to the model's input state.
+    // values are parsed and written to the model's input state.
     public func apply(to fields: any FluentKit.Fields) throws {
         guard let model = fields as? Model else {
             throw Abort(
@@ -166,9 +219,15 @@ extension FillableField: AnyFillableField {
         guard let present = self.wrappedValue else { return }
 
         if let value = present {
-            // A real value: convert (identity for already-matching types)
-            // and record it as a pending change on the model instance.
-            model[keyPath: self.keyPath].value = try self.convert(value)
+            // Reuse decode-time parsing when available. Manually constructed
+            // DTOs and raw values changed after decoding still parse lazily.
+            let parsedValue: Property.Value
+            if let result = self.parsed {
+                parsedValue = try result.get()
+            } else {
+                parsedValue = try self.parse(value)
+            }
+            model[keyPath: self.keyPath].value = parsedValue
         } else if self.isNullable {
             // The column is nullable: an explicit null maps to SQL NULL.
             let nilValue = (Property.Value.self as! any FluentKit.AnyOptionalType.Type).nil as! Property.Value
