@@ -65,10 +65,15 @@ final class TodoPatch: FillableDTO<TodoItem>, @unchecked Sendable {
     @FillableField(\TodoItem.$title) var title: String??
     @FillableField(\TodoItem.$ownerID, guarded: true) var ownerID: UUID??
 
-    override func willApply(to todo: TodoItem, on database: any Database) async throws {
+    override func willApply(
+        to todo: TodoItem,
+        on database: any Database,
+        validations: ValidationCollector
+    ) async throws {
         if case .some(.some(let value)) = ownerID {
             guard try await TodoItem.find(value, on: database) != nil else {
-                throw Abort(.badRequest, reason: "Unknown owner '\(value)'.")
+                validations.fail("Unknown owner '\(value)'.", key: "ownerID")
+                return
             }
         }
         try todo.set(ownerID, to: \.$ownerID)
@@ -476,6 +481,37 @@ func testUpdateWillApply() async throws {
 
     #expect(actions == ["read", "update"])    // existence check + save
     #expect(todo.ownerID == ownerID)
+}
+
+@Test("update returns willApply failures as validation errors")
+func testUpdateWillApplyValidationFailure() async throws {
+    let ownerID = UUID()
+    nonisolated(unsafe) var actions: [String] = []
+    let db = CallbackTestDatabase { query in
+        actions.append(query.action.name)
+        return [] // owner not found; no writes should happen
+    }
+
+    let todo = TodoItem()
+    try todo.output(from: TodoRow(storage: [
+        .id: UUID(),
+        "title": "Old",
+        "is_done": false,
+    ]))
+
+    let patch = try JSONDecoder().decode(TodoPatch.self,
+        from: Data(#"{"ownerID":"\#(ownerID.uuidString)"}"#.utf8))
+
+    do {
+        try await todo.update(patch, on: db.db)
+        Issue.record("Expected a validation error")
+    } catch let error as ValidationsError {
+        #expect(error.fieldErrors["ownerID"]?.first?.contains("Unknown owner") == true)
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+
+    #expect(actions == ["read"]) // existence check only; no save
 }
 
 @Test("validation errors surface at decode time")

@@ -542,10 +542,15 @@ final class UserPatch: FillableDTO<User> {
     @FillableField(\User.$name) var name: String??
     @FillableField(\User.$employerID, guarded: true) var employerID: UUID??
 
-    override func willApply(to user: User, on database: any Database) async throws {
+    override func willApply(
+        to user: User,
+        on database: any Database,
+        validations: ValidationCollector
+    ) async throws {
         if case .some(.some(let employerID)) = employerID {
             guard try await Employer.find(employerID, on: database) != nil else {
-                throw Abort(.badRequest, reason: "Unknown employer '\(employerID)'.")
+                validations.fail("Unknown employer.", key: "employerID")
+                return
             }
         }
         try user.set(employerID, to: \.$employerID)  // keeps absent/null semantics
@@ -556,9 +561,9 @@ final class UserPatch: FillableDTO<User> {
 Guarded fields also skip the automatic null-on-non-nullable check, so the
 subclass decides how an explicit `null` is handled.
 
-- **`willApply(to:on:)`** — an async hook with the database, running after the
-DTO is decoded and applied, before save. This is where uniqueness checks,
-existence checks, and relation resolution live.
+- **`willApply(to:on:validations:)`** — an async hook with the database, running
+after the DTO is decoded and applied, before save. This is where uniqueness
+checks, existence checks, and relation resolution live. Use `validations` to surface errors.
 
 ## FluentPGVector
 

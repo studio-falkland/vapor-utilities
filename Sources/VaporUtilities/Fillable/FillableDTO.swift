@@ -19,7 +19,9 @@ private func fillableKeyName(_ label: String) -> String {
 ///     @FillableField(\Todo.$note) var note: String??        // nullable column
 ///
 ///     override func validate(_ validations: inout Validations) { ... }
-///     override func willApply(to todo: Todo, on database: any Database) async throws { ... }
+///     override func willApply(
+///         to todo: Todo, on database: any Database, validations: ValidationCollector
+///     ) async throws { ... }
 /// }
 ///
 /// // Controller:
@@ -137,7 +139,17 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
     /// relation resolution via `set(_:to:)`. Runs after the DTO's values have
     /// been applied and before the model is saved. Only called by
     /// ``update(_:on:)``.
-    open func willApply(to model: Model, on database: any Database) async throws {}
+    ///
+    /// Record failures with `validations.fail(...)`. The collector supports
+    /// imperative failures only; declarative rules belong in ``validate(_:)``.
+    /// Failures are aggregated into a regular validation error after this hook
+    /// returns and before the model is saved. The model may already have been
+    /// mutated in memory, but it is not saved.
+    open func willApply(
+        to model: Model,
+        on database: any Database,
+        validations: ValidationCollector
+    ) async throws {}
 
     /// Applies all unguarded fillable fields to the model. Identifier fields
     /// and nulls targeting required columns are rejected.
@@ -166,8 +178,8 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
         try self.apply(to: model)
     }
 
-    /// `update`: run database hooks, apply values, and save in one go.
-    /// Validation already ran at decode time. Saving is skipped when nothing
+    /// `update`: run database hooks, check their validations, and save in one go.
+    /// Decode-time validation already ran. Saving is skipped when nothing
     /// changed; creating an empty model is rejected.
     public func update(_ model: Model, on database: any Database) async throws {
         // Stage the present fields in memory, then run DB-dependent hooks.
@@ -175,7 +187,11 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
 
         // DB-dependent work (uniqueness checks, relation resolution) happens
         // here, where the database is available and before anything is saved.
-        try await self.willApply(to: model, on: database)
+        let validations = ValidationCollector()
+        try await self.willApply(to: model, on: database, validations: validations)
+
+        // Check failures recorded by `willApply` before saving.
+        try validations.assertValid()
 
         // No pending changes? For an existing model that's a clean no-op;
         // for a fresh model it means the body was empty — reject that.
@@ -199,7 +215,7 @@ public extension FluentKit.Model {
     /// - `.some(nil)`: writes `NULL` (optional-backed properties only).
     /// - `.some(value)`: writes the value.
     ///
-    /// Used by guarded fields, typically from `FillableDTO.willApply(to:on:)`.
+    /// Used by guarded fields, typically from `FillableDTO.willApply(to:on:validations:)`.
     func set<Property: QueryableProperty, Patched: Codable & Sendable>(
         _ value: Patched??,
         to keyPath: KeyPath<Self, Property>,

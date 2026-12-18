@@ -11,7 +11,7 @@ public protocol AnyFillableField {
     var isNull: Bool { get }
     /// Whether the field is guarded — decoded and validated, but not
     /// auto-applied. Guarded fields are assigned by hand, typically via
-    /// ``FillableDTO/willApply(to:on:)`` and `Model.set(_:to:)`.
+    /// ``FillableDTO/willApply(to:on:validations:)`` and `Model.set(_:to:)`.
     var isGuarded: Bool { get }
     /// Whether the field must appear in the request body. Presence is enforced
     /// at decode time through Vapor's `Validations`; a required field may still
@@ -70,7 +70,7 @@ public final class FillableField<Model, Patched, Property>: @unchecked Sendable
     private let convert: (Patched) throws -> Property.Value
 
     // Guarded fields are decoded and validated but never auto-applied;
-    // the DTO subclass assigns them itself, usually from willApply(to:on:).
+    // the DTO subclass assigns them itself, usually from willApply(to:on:validations:).
     public let isGuarded: Bool
 
     // Required fields must appear in the body. Presence is enforced at decode
