@@ -553,6 +553,9 @@ final class UserPatch: FillableDTO<User> {
 }
 ```
 
+Guarded fields also skip the automatic null-on-non-nullable check, so the
+subclass decides how an explicit `null` is handled.
+
 - **`willApply(to:on:)`** — an async hook with the database, running after the
 DTO is decoded and applied, before save. This is where uniqueness checks,
 existence checks, and relation resolution live.

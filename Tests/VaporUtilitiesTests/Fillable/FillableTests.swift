@@ -75,6 +75,10 @@ final class TodoPatch: FillableDTO<TodoItem>, @unchecked Sendable {
     }
 }
 
+final class TodoGuardedTitle: FillableDTO<TodoItem>, @unchecked Sendable {
+    @FillableField(\TodoItem.$title, guarded: true) var title: String??
+}
+
 final class TodoSchedule: FillableDTO<TodoItem>, @unchecked Sendable {
     nonisolated(unsafe) static let iso = ISO8601DateFormatter()
 
@@ -328,6 +332,21 @@ func testGuardedFieldsNotAutoApplied() throws {
 
     #expect(todo.ownerID == nil)              // guarded → untouched by fill
     #expect(patch.presentKeys.map(\.description).sorted() == ["owner_id"])
+}
+
+@Test("guarded fields skip the automatic null check")
+func testGuardedFieldSkipsAutomaticNullCheck() throws {
+    // `title` is non-nullable, but the field is guarded, so explicit null is
+    // decoded and left for the subclass instead of failing validation.
+    let patch = try JSONDecoder().decode(TodoGuardedTitle.self,
+        from: Data(#"{"title":null}"#.utf8))
+    #expect(patch.title == .some(nil))
+
+    let todo = TodoItem()
+    todo.title = "Existing"
+
+    try todo.fill(patch)                      // guarded → not auto-applied
+    #expect(todo.title == "Existing")
 }
 
 @Test("set helper honors absent, null and value")

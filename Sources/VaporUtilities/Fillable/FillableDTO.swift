@@ -70,7 +70,8 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
 
         // Run the DTO's validations against the original decoder. Required
         // fields get a presence check, explicit nulls on non-nullable columns
-        // get a "cannot be null" failure, then the DTO's own declarative and
+        // get a "cannot be null" failure (guarded fields skip this because the
+        // subclass assigns them itself), then the DTO's own declarative and
         // imperative rules run. Everything aggregates into one
         // `ValidationsError`.
         var validations = Validations()
@@ -78,7 +79,9 @@ open class FillableDTO<Model>: Codable, @unchecked Sendable
             if field.isRequired {
                 field.addRequiredValidation(key, to: &validations)
             }
-            if field.isNull && !field.isNullable {
+            // Guarded fields are assigned by the subclass, so they handle null
+            // themselves instead of getting the automatic non-nullable check.
+            if !field.isGuarded, field.isNull, !field.isNullable {
                 validations.add(
                     .key(key),
                     result: FillableValidationFailure("cannot be null")
